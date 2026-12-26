@@ -78,6 +78,11 @@ type Settings struct {
 	URL          string `json:"url,omitempty"`
 	PrusaLinkURL string `json:"prusalink_url,omitempty"`
 	Profile      string `json:"profile"`
+	// PrinterModel is the model the slicer writes into G-code for this
+	// printer ("COREONE", "MK4S"), which the MRP reads from each G-code
+	// document at upload. It picks this printer's file from a part's
+	// documents. Without it, a part's only G-code document is used.
+	PrinterModel string `json:"printer_model,omitempty"`
 	// Serial is a Bambu printer's serial number, which names its MQTT
 	// topics; Bambu holds its job options. Neither is used by the others.
 	Serial string         `json:"serial,omitempty"`
@@ -148,6 +153,8 @@ type mrpAPI interface {
 	SetStatus(ctx context.Context, id int64, status string, note *string) error
 	Custom(ctx context.Context, kind string, id int64) (json.RawMessage, error)
 	SetCustom(ctx context.Context, kind string, id int64, v any) error
+	Documents(ctx context.Context, partID int64) ([]mrp.Document, error)
+	Download(ctx context.Context, path string, w io.Writer) (string, error)
 	WorkOrders(ctx context.Context, status string) ([]mrp.WorkOrder, error)
 	WorkOrder(ctx context.Context, id int64) (*mrp.WorkOrder, error)
 	CompleteStep(ctx context.Context, stepID int64, qty string, consumed []mrp.Consumed) error
@@ -725,27 +732,18 @@ func (f *Farm) startNext(ctx context.Context, p *Printer, ws *mrp.Workstation) (
 		return nil, nil
 	}
 
-	// Where is the file? The part's custom JSON, by this printer's profile.
-	name, err := f.gcodeFor(ctx, job.Part.ID, p.Settings.Profile)
+	// Where is the file? The part's G-code documents in the MRP, by this
+	// printer's model; failing that, gcode.<profile> in its custom JSON.
+	path, side, problem, err := f.gcodeForJob(ctx, job.Part.ID, p.Settings)
 	if err != nil {
 		return nil, err
 	}
-	if name == "" {
-		f.whyIdle(ws.Code, fmt.Sprintf("%s: part %d has no G-code for profile %s", job.WorkOrder.Number, job.Part.ID, p.Settings.Profile))
+	if problem != "" {
+		f.whyIdle(ws.Code, fmt.Sprintf("%s: %s", job.WorkOrder.Number, problem))
 		return []mrp.Task{{
 			Key: fmt.Sprintf("part-%d-gcode", job.Part.ID), Priority: 2,
-			Message: fmt.Sprintf("%s: no G-code for %s (%s) under profile %q — add it to the part's custom data as gcode.%s.",
-				ws.Name, job.Part.Name, job.WorkOrder.Number, p.Settings.Profile, p.Settings.Profile),
-			Href: fmt.Sprintf("/parts/%d/custom", job.Part.ID),
-		}}, nil
-	}
-	path, side, err := f.resolveGCode(name)
-	if err != nil {
-		f.whyIdle(ws.Code, fmt.Sprintf("%s: G-code %s not found: %v", job.WorkOrder.Number, name, err))
-		return []mrp.Task{{
-			Key: fmt.Sprintf("part-%d-gcode", job.Part.ID), Priority: 2,
-			Message: fmt.Sprintf("%s: G-code %q for %s is not on the printer host: %v", ws.Name, name, job.Part.Name, err),
-			Href:    fmt.Sprintf("/parts/%d/custom", job.Part.ID),
+			Message: fmt.Sprintf("%s: %s (%s): %s", ws.Name, job.Part.Name, job.WorkOrder.Number, problem),
+			Href:    fmt.Sprintf("/parts/%d/documents", job.Part.ID),
 		}}, nil
 	}
 
@@ -829,6 +827,139 @@ func (f *Farm) resumeRunning(ctx context.Context, ws *mrp.Workstation) (*jobRef,
 	return &jobRef{Job: j, resumed: true}, nil
 }
 
+// gcodeForJob finds the file to print for a part on this printer, as a
+// local path, with what the slicer said about it. The MRP's documents
+// come first: the newest G-code document sliced for this printer's
+// model (or, when the printer names no model, the part's only one) in a
+// format its driver takes, fetched into GCodeDir and kept there by its
+// checksum. A part without one falls back to gcode.<profile> in its
+// custom JSON, as parts were set up before the MRP kept G-code. A
+// problem is a reason for a person to act (no file, a download that
+// failed); err is the MRP failing.
+func (f *Farm) gcodeForJob(ctx context.Context, partID int64, st Settings) (path string, side Sidecar, problem string, err error) {
+	docs, err := f.MRP.Documents(ctx, partID)
+	if err != nil {
+		return "", side, "", fmt.Errorf("part %d documents: %w", partID, err)
+	}
+	doc, why := pickGCode(docs, st)
+	if doc != nil {
+		path, err := f.fetchDocument(ctx, *doc)
+		if err != nil {
+			return "", side, fmt.Sprintf("could not fetch G-code %s from the MRP: %v", doc.Filename, err), nil
+		}
+		return path, readSidecar(path), "", nil
+	}
+
+	name, err := f.gcodeFor(ctx, partID, st.Profile)
+	if err != nil {
+		return "", side, "", err
+	}
+	if name == "" {
+		return "", side, why + fmt.Sprintf(", and no gcode.%s in its custom data", st.Profile), nil
+	}
+	path, side, err = f.resolveGCode(name)
+	if err != nil {
+		return "", side, fmt.Sprintf("G-code %q is not on the printer host: %v", name, err), nil
+	}
+	return path, side, "", nil
+}
+
+// pickGCode chooses a part's G-code document for a printer, or says
+// why there is none.
+func pickGCode(docs []mrp.Document, st Settings) (*mrp.Document, string) {
+	var fits []mrp.Document
+	for _, d := range docs {
+		sliced := d.Type == "gcode" || strings.HasSuffix(d.Filename, ".gcode.3mf")
+		if sliced && driverTakes(st.Driver, d.Filename) {
+			fits = append(fits, d)
+		}
+	}
+	if st.PrinterModel == "" {
+		if len(fits) == 1 {
+			return &fits[0], ""
+		}
+		if len(fits) == 0 {
+			return nil, "no G-code document on the part"
+		}
+		return nil, fmt.Sprintf("%d G-code documents on the part, and this printer names no printer_model to choose between them", len(fits))
+	}
+	var best *mrp.Document
+	for i, d := range fits {
+		if d.PrinterModel != nil && strings.EqualFold(strings.TrimSpace(*d.PrinterModel), st.PrinterModel) {
+			if best == nil || d.ID > best.ID { // the newest
+				best = &fits[i]
+			}
+		}
+	}
+	if best == nil {
+		return nil, fmt.Sprintf("no G-code document sliced for %s on the part", st.PrinterModel)
+	}
+	return best, ""
+}
+
+// driverTakes says whether a printer on this driver can print a file:
+// PrusaLink takes Prusa's binary or text G-code, OctoPrint text only,
+// a Bambu printer the sliced 3MF its own slicer exports.
+func driverTakes(driver, name string) bool {
+	switch driver {
+	case "octoprint":
+		return strings.HasSuffix(name, ".gcode")
+	case "bambu":
+		return strings.HasSuffix(name, ".3mf")
+	default:
+		return strings.HasSuffix(name, ".bgcode") || strings.HasSuffix(name, ".gcode")
+	}
+}
+
+// fetchDocument puts a document's bytes in GCodeDir/mrp/<sha256>/,
+// under its own file name (which is the name the printer shows), unless
+// they are there already. The checksum makes a replaced file a new
+// download and an unchanged one none. Old versions are not pruned.
+func (f *Farm) fetchDocument(ctx context.Context, d mrp.Document) (string, error) {
+	name := filepath.Base(d.Filename)
+	if name == "." || name == ".." || name == string(filepath.Separator) || len(d.SHA256) < 16 || strings.ContainsAny(d.SHA256, `/\.`) {
+		return "", fmt.Errorf("document %d: unusable name %q or checksum %q", d.ID, d.Filename, d.SHA256)
+	}
+	dir := filepath.Join(f.Cfg.GCodeDir, "mrp", d.SHA256)
+	path := filepath.Join(dir, name)
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".fetch-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name()) // a no-op once renamed
+	sum, err := f.MRP.Download(ctx, d.URL, tmp)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(sum, d.SHA256) {
+		return "", fmt.Errorf("document %d: checksum %s, the MRP says %s", d.ID, sum, d.SHA256)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return "", err
+	}
+	f.Log.Info("fetched G-code", "document", d.ID, "file", name, "bytes", d.Bytes)
+	return path, nil
+}
+
+// readSidecar is the sidecar beside a file, or failing that what the
+// slicer wrote into the file itself.
+func readSidecar(path string) Sidecar {
+	var side Sidecar
+	if b, err := os.ReadFile(sidecarPath(path)); err == nil && json.Unmarshal(b, &side) == nil {
+		return side
+	}
+	return sidecarFromGCode(path)
+}
+
 // gcodeFor reads gcode.<profile> from the part's custom JSON.
 func (f *Farm) gcodeFor(ctx context.Context, partID int64, profile string) (string, error) {
 	raw, err := f.MRP.Custom(ctx, "parts", partID)
@@ -873,10 +1004,7 @@ func (f *Farm) resolveGCode(name string) (string, Sidecar, error) {
 	if _, err := os.Stat(path); err != nil {
 		return "", side, err
 	}
-	if b, err := os.ReadFile(sidecarPath(path)); err == nil {
-		_ = json.Unmarshal(b, &side)
-	}
-	return path, side, nil
+	return path, readSidecar(path), nil
 }
 
 // sidecarPath is where a sliced file's sidecar is: beside it, with the

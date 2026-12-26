@@ -23,6 +23,8 @@ package mrp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -191,6 +193,68 @@ func (c *Client) Custom(ctx context.Context, kind string, id int64) (json.RawMes
 
 func (c *Client) SetCustom(ctx context.Context, kind string, id int64, v any) error {
 	return c.do(ctx, http.MethodPut, fmt.Sprintf("/api/%s/%d/custom", kind, id), v, nil)
+}
+
+// --- Documents ------------------------------------------------------------
+
+// Document is one of a part's files. For G-code the MRP reads the
+// printer model the file was sliced for at upload; empty when the file
+// didn't say.
+type Document struct {
+	ID           int64   `json:"id"`
+	Type         string  `json:"type"` // "gcode", "model_3d", "datasheet", …
+	Title        string  `json:"title"`
+	Filename     string  `json:"filename"`
+	Bytes        int64   `json:"bytes"`
+	SHA256       string  `json:"sha256"`
+	PrinterModel *string `json:"printer_model"`
+	URL          string  `json:"url"` // "/api/documents/{id}", the bytes
+}
+
+func (c *Client) Documents(ctx context.Context, partID int64) ([]Document, error) {
+	var out struct {
+		Data []Document `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/parts/%d/documents", partID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
+// downloadTimeout bounds one file: G-code is up to 50 MB, and the Pi's
+// link may be slow, so not the 20 seconds a JSON call gets.
+const downloadTimeout = 10 * time.Minute
+
+// Download streams path (a document's url) into w and returns the
+// SHA-256 of what was written, for the caller to compare with the
+// document's.
+func (c *Client) Download(ctx context.Context, path string, w io.Writer) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return "", fmt.Errorf("mrp: build GET %s: %w", path, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.key)
+	resp, err := (&http.Client{}).Do(req) // the context is the timeout
+	if err != nil {
+		return "", fmt.Errorf("mrp: GET %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return "", ErrUnauthorized
+	case resp.StatusCode == http.StatusNotFound:
+		return "", ErrNotFound
+	case resp.StatusCode != http.StatusOK:
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", &Error{Status: resp.StatusCode, Method: http.MethodGet, Path: path, Msg: strings.TrimSpace(string(b))}
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(w, h), resp.Body); err != nil {
+		return "", fmt.Errorf("mrp: GET %s: %w", path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // --- Jobs and steps -------------------------------------------------------

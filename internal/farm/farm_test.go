@@ -80,6 +80,20 @@ type fakeMRP struct {
 	material   *int64
 	outcomes   map[string]string // what the operator chose, by task key
 	tasks      []mrp.Task
+	docs       []mrp.Document    // any part's documents
+	files      map[string][]byte // document bytes, by url
+	downloads  []string
+}
+
+func (m *fakeMRP) Documents(context.Context, int64) ([]mrp.Document, error) { return m.docs, nil }
+func (m *fakeMRP) Download(_ context.Context, path string, w io.Writer) (string, error) {
+	m.downloads = append(m.downloads, path)
+	b, ok := m.files[path]
+	if !ok {
+		return "", mrp.ErrNotFound
+	}
+	w.Write(b)
+	return sha(b), nil
 }
 
 func (m *fakeMRP) StartStep(_ context.Context, stepID, wsID int64) error {
@@ -873,6 +887,16 @@ func (l *lockedMRP) SetCustom(ctx context.Context, kind string, id int64, v any)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.m.SetCustom(ctx, kind, id, v)
+}
+func (l *lockedMRP) Documents(ctx context.Context, id int64) ([]mrp.Document, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.m.Documents(ctx, id)
+}
+func (l *lockedMRP) Download(ctx context.Context, path string, w io.Writer) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.m.Download(ctx, path, w)
 }
 func (l *lockedMRP) WorkOrders(ctx context.Context, status string) ([]mrp.WorkOrder, error) {
 	l.mu.Lock()

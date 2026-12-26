@@ -89,7 +89,8 @@ scp deploy/print-manager.service pi:/tmp/ && ssh pi 'sudo mv /tmp/print-manager.
 ssh pi 'sudo systemctl daemon-reload && sudo systemctl enable --now print-manager && journalctl -fu print-manager'
 ```
 
-Copy sliced files and their sidecars into `/var/lib/print-manager/gcode/`.
+Upload each part's G-code to the MRP as a document (see below); the daemon
+fetches it into `/var/lib/print-manager/gcode/`.
 
 ## Building
 
@@ -111,7 +112,7 @@ The daemon needs two things from the environment and discovers the rest:
 | `MRP_URL` | `https://yourcompany.foudra.com` |
 | `MRP_API_KEY` | A key made under the MRP's *API keys* page, named for the printer farm |
 | `PRINTER_KEY_<CODE>` | One per printer, named by its workstation code upper-cased, other characters as `_`: `PRINTER_KEY_CORE_ONEP_1`. |
-| `GCODE_DIR` | Where a part's G-code name resolves; default `/var/lib/print-manager/gcode` |
+| `GCODE_DIR` | Where G-code fetched from the MRP is kept, and where a custom-data file name resolves; default `/var/lib/print-manager/gcode` |
 | `POLL_INTERVAL` | Default `15s` |
 
 Which printers exist, and where, comes from the MRP: every **active,
@@ -221,16 +222,41 @@ no Bambu Connect, no SDK.
   This proves the address, serial and access code. It cannot prove
   Developer Mode: only starting a print does.
 
-A printed part's G-code is named in **its** custom data, by profile:
-`{"gcode": {"core-one-0.4": "bow_node-case_PP_COREONE.bgcode"}}` — a bare
-name resolves under `GCODE_DIR`, a URL is fetched there once. The
-sidecar `.json` that `scripts/slice.sh` writes beside it supplies
-`per_bed`, `est_seconds` (for the window) and `filament_g` (the actual).
-`slice.sh -n 4 part.stl` puts four copies on the bed (PrusaSlicer
-arranges them), names the file `…_x4.bgcode` and writes `per_bed: 4`:
-each print then completes four units and charges the whole bed's
-filament to them. The render is still one part; the layout the slicer
-chose is not known to Blender.
+A printed part's G-code lives in the MRP, as a **G-code document** on
+the part (the part's *Documents* page, or `POST /api/parts/{id}/documents`
+with `type=gcode`). The MRP reads the printer model the slicer wrote into
+the file at upload ("COREONE", "MK4S"), so a part can hold one file per
+kind of printer. Each printer says which model it is in its workstation
+JSON:
+
+```json
+{"driver": "prusalink", "url": "http://192.168.1.102", "profile": "core-one-0.4", "printer_model": "COREONE"}
+```
+
+and is sent the newest G-code document for that model in a format its
+driver takes (`.bgcode` or `.gcode` for PrusaLink, `.gcode` for
+OctoPrint, `.gcode.3mf` for Bambu). A printer without `printer_model`
+uses the part's only G-code document, and asks for one when there are
+several. The file is fetched once into `GCODE_DIR/mrp/<sha256>/` under
+its own name, checked against the MRP's checksum, and fetched again only
+when the document is replaced. Old copies are not pruned.
+
+Copies per bed, the time estimate (for the window) and the filament in
+grams (the actual) come from the file itself: PrusaSlicer records them
+in a `.bgcode`'s metadata and a `.gcode`'s comments, one `objects_info`
+entry per copy on the bed. Each print completes that many units and
+charges the whole bed's filament to them. A sidecar `.json` beside a
+file, if there is one, still overrides them.
+
+`add-prints.py` in [foudra_tools](https://github.com/kalopa/foudra_tools)
+slices an STL, renders it, and sets up the part with its G-code, STL,
+image, filament BOM line and Print step.
+
+The older way still works, for a part with no G-code document: name the
+file in the part's custom data, by profile,
+`{"gcode": {"core-one-0.4": "bow_node-case_PP_COREONE.bgcode"}}`. A bare
+name resolves under `GCODE_DIR`, and a URL is fetched there once, without
+credentials.
 
 A printer key never goes in the MRP — it is full control of a hot
 machine — so it lives only in `/etc/print-manager/env` on the Pi.
