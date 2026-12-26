@@ -1,11 +1,10 @@
-//
 // Copyright (c) 2026, Kalopa Robotics Limited.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -57,13 +56,13 @@ var errTimeout = errors.New("timed out")
 // printer's pushes into a current report, and reconnects on the next
 // call after the connection drops. Safe for concurrent use.
 type Client struct {
-	host   string
+	host string
 	// The printer's ports; fixed on a real printer, changed by tests.
 	mqttPort, ftpsPort string
 	serial             string
-	code   string
-	opts   Options
-	tls    *tls.Config
+	code               string
+	opts               Options
+	tls                *tls.Config
 
 	dial    sync.Mutex // one connect at a time
 	mu      sync.Mutex
