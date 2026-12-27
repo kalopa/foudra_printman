@@ -122,7 +122,7 @@ profile and the per-printer policy. A Prusa:
 
 ```json
 {"driver": "prusalink", "url": "http://192.168.1.102", "profile": "core-one-0.4",
- "window": {"start": "08:00", "end": "22:00", "timezone": "Europe/Dublin", "must_finish_in_window": true},
+ "window": {"must_finish_in_window": true},
  "filament_policy": {"change_for_priority_at_or_above": 1}}
 ```
 
@@ -130,7 +130,7 @@ A printer behind OctoPrint:
 
 ```json
 {"driver": "octoprint", "url": "http://octopi.local", "profile": "mk3s-0.4",
- "window": {"start": "08:00", "end": "22:00", "timezone": "Europe/Dublin", "must_finish_in_window": true}}
+ "window": {"must_finish_in_window": true}}
 ```
 
 A Bambu Lab printer:
@@ -145,6 +145,21 @@ place of `url`, so stations set up before there was a choice need no
 change. `profile` is any name you like: it picks the G-code from the
 part (below), so use one per printer type and nozzle. The `window` and
 `filament_policy` blocks are optional.
+
+**When a printer prints** is the workstation's hours in the MRP (on its
+page, *Hours*), or the company week when it has none of its own, less
+the company's closures: the same hours planning schedules it by. A
+print starts only while the station is open, and with
+`must_finish_in_window` only if it will also finish before the hours
+end. Hours that meet are one stretch, so to print through the night end
+one day at 24:00 (the form takes `00:00` as an end for midnight) and
+start the next at 00:00; ending at 23:59 leaves a minute's gap, and a
+long print won't start across it. The daemon asks for the hours when a
+print is about to start and keeps the answer for ten minutes, so a
+change in the MRP needs no restart. `print-manager printers` shows each
+printer's hours as the daemon sees them. (`window.start`, `end` and
+`timezone` were the daemon's own hours before workstations had any;
+they are ignored now, with a warning at startup.)
 
 The daemon also writes its own bookkeeping into this JSON
 (`awaiting_clear_job`, `last_completed_job`, `run`). Leave those alone

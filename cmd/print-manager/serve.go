@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -50,8 +51,14 @@ func printersCmd(log *slog.Logger) error {
 		return err
 	}
 	for _, p := range fleet {
-		fmt.Printf("%-14s id %-3d %-28s %-9s %s  profile %s  window %s–%s\n", p.WS.Code, p.WS.ID, p.WS.Name,
-			cmp.Or(p.Settings.Driver, "prusalink"), p.Settings.Address(), p.Settings.Profile, p.Settings.Window.Start, p.Settings.Window.End)
+		fmt.Printf("%-14s id %-3d %-28s %-9s %s  profile %s\n", p.WS.Code, p.WS.ID, p.WS.Name,
+			cmp.Or(p.Settings.Driver, "prusalink"), p.Settings.Address(), p.Settings.Profile)
+		h, err := m.Hours(ctx, p.WS.ID)
+		if err != nil {
+			fmt.Printf("%14s hours: %v\n", "", err)
+			continue
+		}
+		fmt.Printf("%14s hours: %s\n", "", hoursLine(h, p.Settings.Window.MustFinishInWindow))
 	}
 	if len(fleet) == 0 {
 		fmt.Println("no printers to drive")
@@ -84,4 +91,40 @@ func serveCmd(log *slog.Logger) error {
 	err = f.Run(ctx)
 	log.Info("print-manager stopped")
 	return err
+}
+
+// hoursLine is a station's hours in a line, as the MRP gives them: whose
+// week, the week, and the next stretch open.
+func hoursLine(h *mrp.Hours, mustFinish bool) string {
+	var b strings.Builder
+	if h.OwnHours {
+		b.WriteString("its own")
+	} else {
+		b.WriteString("the company week")
+	}
+	days := []string{"", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+	for i, d := range h.Week {
+		sep := ", "
+		if i == 0 {
+			sep = ": "
+		}
+		fmt.Fprintf(&b, "%s%s %s–%s", sep, days[d.Weekday%8], d.Start, d.End)
+	}
+	if len(h.Week) == 0 {
+		b.WriteString(": none")
+	}
+	loc, err := time.LoadLocation(h.Timezone)
+	if err != nil {
+		loc = time.Local
+	}
+	if len(h.Open) > 0 {
+		o := h.Open[0]
+		fmt.Fprintf(&b, "; open %s to %s", o.Start.In(loc).Format("Mon 15:04"), o.End.In(loc).Format("Mon 15:04"))
+	} else {
+		b.WriteString("; not open in the next three days")
+	}
+	if mustFinish {
+		b.WriteString("; a print must finish inside them")
+	}
+	return b.String()
 }

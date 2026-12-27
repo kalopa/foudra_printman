@@ -86,11 +86,11 @@ type Settings struct {
 	// topics; Bambu holds its job options. Neither is used by the others.
 	Serial string         `json:"serial,omitempty"`
 	Bambu  *bambu.Options `json:"bambu,omitempty"`
+	// Window is when to print. The hours themselves are the
+	// workstation's in the MRP (see inHours); this is only the policy:
+	// whether a print must also finish inside them, or only start.
 	Window struct {
-		Start              string `json:"start"`
-		End                string `json:"end"`
-		Timezone           string `json:"timezone"`
-		MustFinishInWindow bool   `json:"must_finish_in_window"`
+		MustFinishInWindow bool `json:"must_finish_in_window"`
 	} `json:"window"`
 	FilamentPolicy struct {
 		ChangeForPriorityAtOrAbove int `json:"change_for_priority_at_or_above"`
@@ -164,6 +164,7 @@ type mrpAPI interface {
 	ReplaceTasks(ctx context.Context, source string, tasks []mrp.Task) error
 	TaskStates(ctx context.Context, source string) ([]mrp.TaskState, error)
 	Next(ctx context.Context, wsID int64, material *int64) (*mrp.Job, error)
+	Hours(ctx context.Context, wsID int64) (*mrp.Hours, error)
 }
 
 // KeyEnvFor is the environment variable holding a station's printer
@@ -216,6 +217,16 @@ func Discover(ctx context.Context, m mrpAPI, log *slog.Logger) ([]*Printer, erro
 			if err := json.Unmarshal(raw, &st); err != nil {
 				log.Warn("workstation custom JSON unreadable; skipping", "workstation", ws.Code, "err", err)
 				continue
+			}
+			// window.start and end came before workstations had hours
+			// in the MRP. They are not read now; say so, once, rather
+			// than leave someone editing a setting that does nothing.
+			var old struct {
+				Window struct{ Start, End string } `json:"window"`
+			}
+			if json.Unmarshal(raw, &old) == nil && (old.Window.Start != "" || old.Window.End != "") {
+				log.Warn("window.start and window.end in the custom data are no longer used: the workstation's hours in the MRP are (they are dropped at the next save)",
+					"workstation", ws.Code, "start", old.Window.Start, "end", old.Window.End)
 			}
 		}
 		if st.Address() == "" {
@@ -270,7 +281,7 @@ type Farm struct {
 	Log  *slog.Logger
 	Poll time.Duration
 	Cfg  Config
-	// now is a seam for the window tests; nil means time.Now.
+	// now is a seam for the hours tests; nil means time.Now.
 	now func() time.Time
 
 	// Each printer runs in a goroutine of its own (runFleet), and these
@@ -285,6 +296,9 @@ type Farm struct {
 	// lastWhy is the last logged reason each printer is not printing,
 	// by workstation code; see whyIdle.
 	lastWhy map[string]string
+	// hours is each workstation's hours as last asked of the MRP, by
+	// workstation id; see inHours.
+	hours map[int64]heldHours
 
 	// pubMu guards tasks and is held across the MRP call that publishes
 	// them; see publishTasks.
@@ -746,9 +760,13 @@ func (f *Farm) startNext(ctx context.Context, p *Printer, ws *mrp.Workstation) (
 		}}, nil
 	}
 
-	// The window: start only if this run fits.
-	if ok, why := f.inWindow(p.Settings, side.EstSeconds); !ok {
-		f.whyIdle(ws.Code, fmt.Sprintf("%s: outside operating window: %s", job.WorkOrder.Number, why))
+	// The hours: start only if this run fits.
+	ok, why, err := f.inHours(ctx, p, side.EstSeconds)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		f.whyIdle(ws.Code, fmt.Sprintf("%s: outside the workstation's hours: %s", job.WorkOrder.Number, why))
 		return nil, nil
 	}
 
@@ -1043,46 +1061,76 @@ func fetch(url, dest string) error {
 	return os.Rename(tmp, dest)
 }
 
-// inWindow applies the per-printer operating window. With
-// must_finish_in_window, a run must END before the window closes.
-func (f *Farm) inWindow(st Settings, estSeconds int) (bool, string) {
-	w := st.Window
-	if w.Start == "" || w.End == "" {
-		return true, ""
+// hoursFor is how long the MRP's answer about a workstation's hours is
+// used before asking again. The answer runs from the moment it was
+// given, so it must be refreshed as the clock moves; and someone who
+// changes the hours in the MRP sees the printer follow within this,
+// with no restart. It is only asked when a print is about to start.
+const hoursFor = 10 * time.Minute
+
+type heldHours struct {
+	at time.Time
+	h  *mrp.Hours
+}
+
+// workstationHours is the MRP's hours for a station, at most hoursFor old.
+func (f *Farm) workstationHours(ctx context.Context, wsID int64) (*mrp.Hours, error) {
+	now := f.clock()
+	f.mu.Lock()
+	held, ok := f.hours[wsID]
+	f.mu.Unlock()
+	if ok && now.Sub(held.at) < hoursFor && now.Sub(held.at) >= 0 {
+		return held.h, nil
 	}
-	loc := time.Local
-	if w.Timezone != "" {
-		if l, err := time.LoadLocation(w.Timezone); err == nil {
-			loc = l
+	h, err := f.MRP.Hours(ctx, wsID)
+	if err != nil {
+		return nil, fmt.Errorf("hours for workstation %d: %w", wsID, err)
+	}
+	f.mu.Lock()
+	if f.hours == nil {
+		f.hours = map[int64]heldHours{}
+	}
+	f.hours[wsID] = heldHours{at: now, h: h}
+	f.mu.Unlock()
+	return h, nil
+}
+
+// inHours reports whether a print may start now: the station is open
+// (its hours in the MRP, closures and all), and, when the policy says it
+// must finish inside them, the print ends before the stretch it starts
+// in does. A stretch running through midnight is one stretch, so hours
+// to 24:00 on Sunday and from 00:00 on Monday print through the night.
+func (f *Farm) inHours(ctx context.Context, p *Printer, estSeconds int) (bool, string, error) {
+	h, err := f.workstationHours(ctx, p.WS.ID)
+	if err != nil {
+		return false, "", err
+	}
+	loc, err := time.LoadLocation(h.Timezone)
+	if err != nil {
+		loc = time.Local
+	}
+	now := f.clock()
+	clock := func(t time.Time) string {
+		t = t.In(loc)
+		if t.Format("2006-01-02") != now.In(loc).Format("2006-01-02") {
+			return t.Format("Mon 15:04")
 		}
+		return t.Format("15:04")
 	}
-	now := f.clock().In(loc)
-	parse := func(s string) (time.Time, bool) {
-		t, err := time.ParseInLocation("15:04", s, loc)
-		if err != nil {
-			return time.Time{}, false
+	for _, st := range h.Open {
+		if now.Before(st.Start) {
+			return false, "closed until " + clock(st.Start), nil
 		}
-		return time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, loc), true
-	}
-	start, ok1 := parse(w.Start)
-	end, ok2 := parse(w.End)
-	if !ok1 || !ok2 {
-		return true, ""
-	}
-	if now.Before(start) {
-		return false, "before " + w.Start
-	}
-	finish := now
-	if w.MustFinishInWindow {
-		finish = now.Add(time.Duration(estSeconds) * time.Second)
-	}
-	if finish.After(end) {
-		if w.MustFinishInWindow {
-			return false, fmt.Sprintf("would finish at %s, after %s", finish.Format("15:04"), w.End)
+		if !now.Before(st.End) {
+			continue
 		}
-		return false, "after " + w.End
+		finish := now.Add(time.Duration(estSeconds) * time.Second)
+		if p.Settings.Window.MustFinishInWindow && finish.After(st.End) {
+			return false, fmt.Sprintf("would finish at %s, after %s", clock(finish), clock(st.End)), nil
+		}
+		return true, "", nil
 	}
-	return true, ""
+	return false, "closed for the next few days", nil
 }
 
 // completeFinishedRun finds the running step on this station and

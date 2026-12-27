@@ -81,6 +81,17 @@ type fakeMRP struct {
 	docs       []mrp.Document    // any part's documents
 	files      map[string][]byte // document bytes, by url
 	downloads  []string
+	hours      *mrp.Hours // nil: open around the clock
+	hoursAsked int
+}
+
+func (m *fakeMRP) Hours(context.Context, int64) (*mrp.Hours, error) {
+	m.hoursAsked++
+	if m.hours != nil {
+		return m.hours, nil
+	}
+	always := mrp.Stretch{Start: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)}
+	return &mrp.Hours{Timezone: "UTC", OwnHours: true, Open: []mrp.Stretch{always}}, nil
 }
 
 func (m *fakeMRP) Documents(context.Context, int64) ([]mrp.Document, error) { return m.docs, nil }
@@ -445,27 +456,69 @@ func TestWindowAndMissingGCode(t *testing.T) {
 		t.Errorf("missing gcode: tasks=%v uploads=%v", tasks, pr.uploads)
 	}
 
-	// Window: a 4-hour job at 20:00 with a 22:00 finish-by does not start.
+	// Hours: the station's in the MRP. A 4-hour job at 20:00 on Sunday,
+	// open until 22:00 and must finish inside: it does not start.
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "case.bgcode"), []byte("GCODE"), 0o644)
 	os.WriteFile(filepath.Join(dir, "case.json"), []byte(`{"est_seconds": 14400}`), 0o644)
 	m.partCustom = `{"gcode": {"core-one-0.4": "case.bgcode"}}`
 	f.Cfg.GCodeDir = dir
-	p.Settings.Window.Start, p.Settings.Window.End, p.Settings.Window.Timezone, p.Settings.Window.MustFinishInWindow = "08:00", "22:00", "UTC", true
-	f.now = func() time.Time { return time.Date(2026, 9, 28, 20, 0, 0, 0, time.UTC) }
+	p.Settings.Window.MustFinishInWindow = true
+	at := func(d, h int) time.Time { return time.Date(2026, 12, d, h, 0, 0, 0, time.UTC) }
+	m.hours = &mrp.Hours{Timezone: "Europe/Dublin", Open: []mrp.Stretch{{Start: at(27, 8), End: at(27, 22)}, {Start: at(28, 8), End: at(28, 22)}}}
+	f.now = func() time.Time { return at(27, 20) }
 	if _, err := f.Tick(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
 	if len(pr.uploads) != 0 {
-		t.Errorf("started outside the window: %v", pr.uploads)
+		t.Errorf("started a print that would run past the hours: %v", pr.uploads)
 	}
-	// At 10:00 it starts.
-	f.now = func() time.Time { return time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC) }
+	if why := f.lastWhy[m.ws.Code]; !strings.Contains(why, "would finish at Mon 00:00, after 22:00") {
+		t.Errorf("why = %q", why)
+	}
+
+	// The hours are changed in the MRP to run on through midnight (24:00
+	// Sunday, 00:00 Monday: one stretch). Asked again within ten minutes,
+	// the daemon still has the old answer; after that, the new one.
+	m.hours = &mrp.Hours{Timezone: "Europe/Dublin", Open: []mrp.Stretch{{Start: at(27, 8), End: at(28, 22)}}}
+	f.now = func() time.Time { return at(27, 20).Add(5 * time.Minute) }
 	if _, err := f.Tick(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
-	if len(pr.uploads) != 1 {
-		t.Errorf("did not start inside the window: %v", pr.uploads)
+	if len(pr.uploads) != 0 || m.hoursAsked != 1 {
+		t.Errorf("within ten minutes: uploads %v, asked %d times, want the held answer", pr.uploads, m.hoursAsked)
+	}
+	f.now = func() time.Time { return at(27, 20).Add(11 * time.Minute) }
+	if _, err := f.Tick(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.uploads) != 1 || m.hoursAsked != 2 {
+		t.Errorf("after ten minutes: uploads %v, asked %d times, want the new hours and a print", pr.uploads, m.hoursAsked)
+	}
+}
+
+// Closed now: nothing starts, and the log says until when.
+func TestClosedUntil(t *testing.T) {
+	m := &fakeMRP{ws: station()}
+	job := &mrp.Job{StepID: 41, Name: "Print"}
+	job.WorkOrder.Number = "WO-00020"
+	job.Part.ID, job.Part.Name = 917, "Bow node case"
+	m.next = job
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "case.bgcode"), []byte("GCODE"), 0o644)
+	m.partCustom = `{"gcode": {"core-one-0.4": "case.bgcode"}}`
+	pr := &fakePrinter{state: printer.Idle}
+	p := &Printer{WS: m.ws, Link: pr, Settings: Settings{Profile: "core-one-0.4"}}
+	f := newFarm(m)
+	f.Cfg.GCodeDir = dir
+	at := func(d, h int) time.Time { return time.Date(2026, 12, d, h, 0, 0, 0, time.UTC) }
+	m.hours = &mrp.Hours{Timezone: "UTC", Open: []mrp.Stretch{{Start: at(28, 9), End: at(28, 17)}}}
+	f.now = func() time.Time { return at(27, 23) }
+	if _, err := f.Tick(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.uploads) != 0 || !strings.Contains(f.lastWhy[m.ws.Code], "closed until Mon 09:00") {
+		t.Errorf("uploads %v, why %q", pr.uploads, f.lastWhy[m.ws.Code])
 	}
 }
 
@@ -935,6 +988,11 @@ func (l *lockedMRP) ReplaceTasks(ctx context.Context, source string, t []mrp.Tas
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.m.ReplaceTasks(ctx, source, t)
+}
+func (l *lockedMRP) Hours(ctx context.Context, wsID int64) (*mrp.Hours, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.m.Hours(ctx, wsID)
 }
 func (l *lockedMRP) TaskStates(ctx context.Context, source string) ([]mrp.TaskState, error) {
 	l.mu.Lock()

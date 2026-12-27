@@ -289,6 +289,38 @@ type Job struct {
 	RequiresMaterialChange bool         `json:"requires_material_change"`
 }
 
+// Hours is when a workstation works, as the MRP keeps it: its own hours,
+// or the company week when it has none (OwnHours false), less closures.
+// Open is the stretches it is open from the moment asked, those that
+// meet already joined, so a print may run through one but not past it.
+type Hours struct {
+	Timezone string `json:"timezone"`
+	OwnHours bool   `json:"own_hours"`
+	Week     []struct {
+		Weekday int    `json:"weekday"` // ISO: 1 Monday … 7 Sunday
+		Start   string `json:"start"`   // "08:00"
+		End     string `json:"end"`     // "24:00" is midnight at the day's end
+	} `json:"week"`
+	Open []Stretch `json:"open"`
+}
+
+// Stretch is one unbroken run of working time.
+type Stretch struct {
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
+}
+
+// Hours asks when a workstation is open from now, a few days ahead.
+func (c *Client) Hours(ctx context.Context, wsID int64) (*Hours, error) {
+	var env struct {
+		Data Hours `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/workstations/%d/hours?days=3", wsID), nil, &env); err != nil {
+		return nil, err
+	}
+	return &env.Data, nil
+}
+
 // Next asks what the station should do now. material restricts to jobs
 // consuming that part ("anything ready in what I have loaded?"). Nil
 // when nothing is ready or the station is not idle.
