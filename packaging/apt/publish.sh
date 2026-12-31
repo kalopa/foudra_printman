@@ -20,27 +20,43 @@
 #   publish.sh <tag> <signing-key>
 # with KUBE_CONTEXT, KUBE_NS, KUBE_TARGET and DPKG_DIR in the environment:
 # the repository lives in DPKG_DIR inside KUBE_TARGET (the nginx
-# deployment), reached with kubectl exec and tar.
+# deployment), reached with kubectl exec and tar, and is served at
+# DPKG_URL (default https://download.kalopa.com/dpkg).
 #
-# The repository is pulled down first, so it keeps every earlier
-# version; the new packages join its pool, the indexes are rebuilt, and
-# Release is signed here, with the key on this machine.
-# Needs gh, kubectl, gpg and apt-ftparchive (apt-utils).
+# The repository is shared with Kalopa's other packages (kprog, ...),
+# and keeps every earlier version. Everything already published
+# is fetched over HTTPS and checked against the signed index (kubectl
+# exec silently truncates large streams, so it is only used for the
+# few small files we send); the new packages join the pool, the indexes
+# are rebuilt and Release is signed here, with the key on this machine.
+# Only the new packages and the indexes are sent back, and each is
+# checked on the server before the next step.
+# Needs gh, kubectl, gpg, curl and apt-ftparchive (apt-utils).
 #
 set -eu
 
 tag=$1 key=$2
 : "${KUBE_CONTEXT:?}" "${KUBE_NS:?}" "${KUBE_TARGET:?}" "${DPKG_DIR:?}"
-# kx runs a command in the deployment; kxi also feeds it stdin. Only
-# push uses -i: with it, kubectl ends the session when its own stdin
-# closes, which cuts short a tar being read back.
+url=${DPKG_URL:-https://download.kalopa.com/dpkg}
+die() { echo "publish: $*" >&2; exit 1; }
+# kx runs a command in the deployment; kxi also feeds it stdin.
 kx() { kubectl --context="$KUBE_CONTEXT" -n "$KUBE_NS" exec "$KUBE_TARGET" -- "$@"; }
 kxi() { kubectl --context="$KUBE_CONTEXT" -n "$KUBE_NS" exec -i "$KUBE_TARGET" -- "$@"; }
-# push <paths...>: copy them (relative to the local repository) into
-# DPKG_DIR, as tar, owned by whoever the server runs as.
+# push <paths...>: copy files (relative to the local repository) into
+# DPKG_DIR, as tar, owned by whoever the server runs as; then make sure
+# every one arrived intact, sending them again if not.
 push() {
-	tar -C "$repo" --owner=0 --group=0 --numeric-owner -cf - "$@" |
-		kxi sh -c "mkdir -p '$DPKG_DIR' && tar -C '$DPKG_DIR' -o -xf -"
+	(cd "$repo" && sha256sum "$@") > "$repo/.push.sum"
+	for try in 1 2 3 4 5; do
+		tar -C "$repo" --owner=0 --group=0 --numeric-owner -cf - "$@" |
+			kxi sh -c "mkdir -p '$DPKG_DIR' && tar -C '$DPKG_DIR' -o -xf -" || true
+		if kx sh -c "cd '$DPKG_DIR' && sha256sum $*" 2>/dev/null | cmp -s - "$repo/.push.sum"; then
+			rm -f "$repo/.push.sum"
+			return 0
+		fi
+		echo "publish: upload of $* didn't arrive intact (try $try), sending again" >&2
+	done
+	die "could not upload $* intact"
 }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
@@ -49,7 +65,7 @@ repo=$top/bin/dpkg
 suite=stable
 arches="arm64 armhf amd64"
 
-for t in gh kubectl gpg apt-ftparchive; do
+for t in gh kubectl gpg curl apt-ftparchive; do
 	command -v $t >/dev/null || { echo "publish: $t is needed" >&2; exit 1; }
 done
 ls "$debs"/*.deb >/dev/null 2>&1 || { echo "publish: no packages in $debs" >&2; exit 1; }
@@ -66,17 +82,40 @@ else
 		--title "$tag" --generate-notes --verify-tag
 fi
 
-# 2. The apt repository: pull, add, index, sign, push.
+# 2. The apt repository: pull, add, index, sign, push. Pull what the
+# current, signed, index says is there, checking every file.
 rm -rf "$repo"
 mkdir -p "$repo"
-if kx test -d "$DPKG_DIR/pool"; then
-	kx tar -C "$DPKG_DIR" -cf - pool | tar -C "$repo" -xf -
+if kx test -f "$DPKG_DIR/dists/$suite/InRelease"; then
+	curl -fsS "$url/dists/$suite/InRelease" -o "$repo/InRelease.old" ||
+		die "can't fetch $url/dists/$suite/InRelease"
+	gpg --quiet --batch --yes --output "$repo/Release.old" --decrypt "$repo/InRelease.old" 2>/dev/null ||
+		die "the published InRelease doesn't verify"
+	: > "$repo/pool.sum"
+	for a in $arches; do
+		p=main/binary-$a/Packages
+		curl -fsS "$url/dists/$suite/$p" -o "$repo/Packages.old" || die "can't fetch $p"
+		sum=$(sha256sum < "$repo/Packages.old" | cut -d' ' -f1)
+		sed -n '/^SHA256:/,$p' "$repo/Release.old" | grep -q " $sum .* $p\$" ||
+			die "$p doesn't match the signed Release"
+		awk '/^Filename:/ {f=$2} /^SHA256:/ {s=$2} /^$/ {if (f) print s "  " f; f=s=""}
+			END {if (f) print s "  " f}' "$repo/Packages.old" >> "$repo/pool.sum"
+	done
+	sort -u -o "$repo/pool.sum" "$repo/pool.sum"
+	echo "publish: fetching $(wc -l < "$repo/pool.sum") published package(s)"
+	while read -r sum f; do
+		curl -fsS --create-dirs "$url/$f" -o "$repo/$f" || die "can't fetch $f"
+	done < "$repo/pool.sum"
+	(cd "$repo" && sha256sum --quiet -c pool.sum) || die "published packages don't match the index"
+	rm -f "$repo/InRelease.old" "$repo/Release.old" "$repo/Packages.old" "$repo/pool.sum"
+elif kx test -d "$DPKG_DIR/pool"; then
+	die "$KUBE_TARGET:$DPKG_DIR has a pool but no index; sort that out by hand"
 else
 	echo "publish: no repository at $KUBE_TARGET:$DPKG_DIR yet; starting one"
 fi
-pool=$repo/pool/main/f/foudra-printman
-mkdir -p "$pool"
-cp "$debs"/*.deb "$pool/"
+pool=pool/main/f/foudra-printman
+mkdir -p "$repo/$pool"
+cp "$debs"/*.deb "$repo/$pool/"
 
 cd "$repo"
 for a in $arches; do
@@ -101,6 +140,7 @@ install -m 0644 "$here/setup.sh" setup.sh
 
 # Packages first, then the signed indexes that name them, so apt never
 # sees an index whose files aren't there yet.
-push pool kalopa.gpg setup.sh
-push dists
+cd "$repo"
+push $(cd "$debs" && for f in *.deb; do echo "$pool/$f"; done) kalopa.gpg setup.sh
+push $(find dists -type f | sort)
 echo "published $tag to GitHub and $KUBE_TARGET:$DPKG_DIR"
