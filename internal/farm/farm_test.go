@@ -291,6 +291,44 @@ func TestFinishedPrintBlocksThenCompletesOnReady(t *testing.T) {
 	}
 }
 
+// Someone paused the step in the MRP while it printed, to move another
+// job up the board. The bed was still printed: "Bed clear, parts good"
+// completes the step it was printed for, and the station is handed back
+// without a second Ready on the workstation page.
+func TestBedPrintedForAPausedStepStillCounts(t *testing.T) {
+	m := &fakeMRP{ws: station()}
+	m.ws.Status = "busy"
+	m.order = mrp.WorkOrder{ID: 6, Number: "WO-00001", Status: "in_progress", Quantity: "12"}
+	m.order.Part.ID = 917
+	m.step = &mrp.Step{ID: 41, Name: "Print", Status: "pending", QuantityDone: "0"} // paused: no station
+	pr := &fakePrinter{state: printer.Finished, jobID: 141}
+	p := &Printer{WS: m.ws, Link: pr, Settings: Settings{Run: &Run{StepID: 41, WorkOrder: "WO-00001", PerBed: "1", JobID: 141}}}
+	m.custom = p.Settings
+	f := newFarm(m)
+
+	if _, err := f.Tick(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if m.ws.Status != "blocked" {
+		t.Fatalf("after finish: status=%s", m.ws.Status)
+	}
+	m.outcomes = map[string]string{"CORE_ONEP_1-bed-141": "ready"}
+	f.refreshOutcomes(context.Background())
+	p.Settings = m.custom
+	if _, err := f.Tick(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.completed) != 1 || m.completed[0] != "1" {
+		t.Errorf("completed = %v, want the one bed", m.completed)
+	}
+	if len(m.paused) != 0 {
+		t.Errorf("paused again: %v", m.paused)
+	}
+	if m.ws.Status != "idle" {
+		t.Errorf("status = %s, want idle after the bed was cleared", m.ws.Status)
+	}
+}
+
 func TestKeyEnvFor(t *testing.T) {
 	for in, want := range map[string]string{"CORE_ONEP_1": "PRINTER_KEY_CORE_ONEP_1", "print-2": "PRINTER_KEY_PRINT_2"} {
 		if got := KeyEnvFor(in); got != want {

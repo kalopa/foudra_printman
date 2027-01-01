@@ -1138,11 +1138,11 @@ func (f *Farm) inHours(ctx context.Context, p *Printer, estSeconds int) (bool, s
 // JSON when set, else the remaining quantity. Idempotent per PrusaLink
 // job id via the workstation's custom JSON.
 func (f *Farm) completeFinishedRun(ctx context.Context, p *Printer, ws *mrp.Workstation, jobID int) error {
-	step, wo, err := f.runningStep(ctx, ws.ID)
+	run := p.Settings.Run
+	step, wo, err := f.printedStep(ctx, ws.ID, run)
 	if err != nil {
 		return err
 	}
-	run := p.Settings.Run
 	// Whatever happens below, the bed has been cleared: stop asking, and
 	// the run — if there was one — is over.
 	p.Settings.AwaitingClearJob = 0
@@ -1153,7 +1153,7 @@ func (f *Farm) completeFinishedRun(ctx context.Context, p *Printer, ws *mrp.Work
 	}
 	if step == nil {
 		f.Log.Info("bed cleared but no running step on this station; nothing to complete", "workstation", ws.Code, "job", jobID)
-		return nil
+		return f.markIdle(ctx, ws, "bed cleared")
 	}
 	if run != nil && run.StepID != step.ID {
 		f.Log.Warn("running step is not the one this daemon started; completing it at standard", "workstation", ws.Code, "started", run.StepID, "running", step.ID)
@@ -1193,7 +1193,9 @@ func (f *Farm) completeFinishedRun(ctx context.Context, p *Printer, ws *mrp.Work
 	// keeping it: the MRP then decides whether the next bed is this
 	// order again or something more urgent. A five-bed order still runs
 	// straight through when nothing else is due sooner.
-	if left := remaining(wo.Quantity, step.QuantityDone); left != "" {
+	// A step paused during the print (someone moving another job up the
+	// board) is already back in the queue.
+	if left := remaining(wo.Quantity, step.QuantityDone); left != "" && step.Status == "running" {
 		if r, ok := new(big.Rat).SetString(left); ok {
 			if done, ok := new(big.Rat).SetString(qty); ok && r.Cmp(done) > 0 {
 				if err := f.MRP.PauseStep(ctx, step.ID); err != nil {
@@ -1212,11 +1214,11 @@ func (f *Farm) completeFinishedRun(ctx context.Context, p *Printer, ws *mrp.Work
 // run), nothing is produced, and the step stays open so the next idle
 // tick prints the bed again.
 func (f *Farm) scrapFinishedRun(ctx context.Context, p *Printer, ws *mrp.Workstation, jobID int) error {
-	step, wo, err := f.runningStep(ctx, ws.ID)
+	run := p.Settings.Run
+	step, wo, err := f.printedStep(ctx, ws.ID, run)
 	if err != nil {
 		return err
 	}
-	run := p.Settings.Run
 	p.Settings.AwaitingClearJob = 0
 	p.Settings.LastCompletedJob = jobID
 	p.Settings.Run = nil
@@ -1257,6 +1259,37 @@ func (f *Farm) markIdle(ctx context.Context, ws *mrp.Workstation, why string) er
 	}
 	note := autoTag + why
 	return f.MRP.SetStatus(ctx, ws.ID, "idle", &note)
+}
+
+// printedStep is the step the bed on this station was printed for: the
+// one running here, else the one this daemon started if it is still
+// open. Someone may have paused it in the MRP while it printed, to move
+// another job up the board; the print still happened and its parts
+// still count.
+func (f *Farm) printedStep(ctx context.Context, wsID int64, run *Run) (*mrp.Step, *mrp.WorkOrder, error) {
+	step, wo, err := f.runningStep(ctx, wsID)
+	if err != nil || step != nil || run == nil || run.StepID == 0 {
+		return step, wo, err
+	}
+	orders, err := f.MRP.WorkOrders(ctx, "in_progress")
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, o := range orders {
+		if o.Number != run.WorkOrder {
+			continue
+		}
+		full, err := f.MRP.WorkOrder(ctx, o.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i := range full.Steps {
+			if s := &full.Steps[i]; s.ID == run.StepID && s.Status == "pending" {
+				return s, full, nil
+			}
+		}
+	}
+	return nil, nil, nil
 }
 
 // runningStep is the step in progress on this station, if any.
